@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/core/*.db
+data/external/*.db
+data/core/logs/*.jsonl
