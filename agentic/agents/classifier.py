@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 
@@ -41,6 +42,7 @@ _INTENTS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _URGENT_WORDS = ("urgent", "asap", "immediately", "today", "unsafe", "emergency")
+OVERDUE_AFTER = timedelta(hours=48)
 
 
 def classify_ticket(
@@ -49,6 +51,22 @@ def classify_ticket(
 ) -> dict[str, Any]:
     """Return a stable category, priority, and handoff flag for a ticket."""
     ticket_metadata = metadata or {}
+    received_at = ticket_metadata.get("received_at")
+    is_overdue = False
+    if "received_at" in ticket_metadata:
+        if not isinstance(received_at, str):
+            raise ValueError("metadata.received_at must be an ISO 8601 string.")
+        try:
+            received = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ValueError("metadata.received_at must be an ISO 8601 string.") from error
+        if received.tzinfo is None:
+            received = received.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        if received > now:
+            raise ValueError("metadata.received_at must not be in the future.")
+        is_overdue = now - received >= OVERDUE_AFTER
+
     tags = ticket_metadata.get("tags", [])
     if isinstance(tags, str):
         tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
@@ -75,6 +93,8 @@ def classify_ticket(
     )
     if issue_type == "safety":
         priority = "urgent"
+    elif is_overdue and priority_rank[priority] < priority_rank["high"]:
+        priority = "high"
 
     complexity = str(ticket_metadata.get("complexity", "normal")).lower()
     if complexity not in {"low", "normal", "medium", "high", "complex"}:
@@ -90,11 +110,16 @@ def classify_ticket(
     else:
         handoff_reason = handoff_reasons.get(issue_type, "")
     if priority in {"high", "urgent"} and not handoff_reason:
-        handoff_reason = f"{priority.title()} ticket priority requires human review."
+        handoff_reason = (
+            "Ticket received at least 48 hours ago requires human review."
+            if is_overdue
+            else f"{priority.title()} ticket priority requires human review."
+        )
     return {
         "issue_type": issue_type,
         "priority": priority,
         "complexity": complexity,
+        "is_overdue": is_overdue,
         "requires_human": bool(handoff_reason),
         "handoff_reason": handoff_reason,
     }

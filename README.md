@@ -36,12 +36,49 @@ python 03_agentic_app.py --once "I can't log in to my account" --email alice.kin
 ```
 
 Optional ticket metadata can be supplied with `--channel`, `--urgency`,
-`--complexity`, and repeatable `--tag` flags. High/urgent priority and high
-complexity route to human review. For example:
+`--complexity`, repeatable `--tag` flags, and `--received-at` for a
+single-ticket run. Receipt times use ISO 8601; a missing timezone is interpreted
+as UTC, and future or invalid times are rejected. Tickets received **at least
+48 hours ago** are raised to high priority and routed for human review; this is
+a demo policy, not a Cultpass service-level agreement. High/urgent priority
+and high complexity also route to human review.
+
+### Sample routing demonstrations
+
+After setup, run the following from this directory:
 
 ```powershell
-python 03_agentic_app.py --once "I need help with my reservation" --email bob.stone@granite.com --channel email --urgency high --tag reservation
+# Normal: knowledge agent, then a grounded subscription response.
+python 03_agentic_app.py --once "What is included in my CultPass subscription?"
+
+# Safety: supervisor routes directly to the escalation agent.
+python 03_agentic_app.py --once "There is an unsafe situation at the venue."
+
+# High priority: account lookup first, then human review.
+python 03_agentic_app.py --once "I need help with my reservation" --email bob.stone@granite.com --urgency high
+
+# High complexity: knowledge and account lookup, then human review.
+python 03_agentic_app.py --once "What is included in my CultPass subscription?" --complexity high
+
+# Older than 48 hours: the same subscription question is raised to high
+# priority and routed to account lookup and human review.
+$received = (Get-Date).ToUniversalTime().AddHours(-49).ToString("o")
+python 03_agentic_app.py --once "What is included in my CultPass subscription?" --received-at $received
+
+# Billing classification: knowledge lookup, then human review.
+python 03_agentic_app.py --once "Please refund the duplicate payment."
+
+# Ambiguous: multiple reservation articles are equally relevant.
+python 03_agentic_app.py --once "I need help with my reservation"
+
+# Low confidence: one matching term diluted by unrelated words.
+$noise = (0..24 | ForEach-Object { "unrelatedword$_" }) -join " "
+python 03_agentic_app.py --once "password $noise"
 ```
+
+The response shows the outcome and handoff reason. To inspect actual supervisor
+destinations, search `data/core/logs/udahub.jsonl` for `route.selected`; each
+event includes a ticket ID, received date, and destination.
 
 The setup script creates `data/external/cultpass.db` and
 `data/core/udahub.db` from the JSONL files in this folder. It is safe to rerun:
@@ -57,11 +94,54 @@ python -m unittest discover -s tests -v
 
 The tests cover knowledge-base size and retrieval, metadata-based routing,
 account and support-request tools, human escalation, cross-session memory,
-structured logs, and grounded responses. All tests use temporary SQLite
+structured logs, grounded responses, and confidence/ambiguity boundaries.
+Confidence is a lexical relevance heuristic, not a probability; the resolver
+requires at least 0.12 and escalates when a second match has at least 90% of
+the top uncapped score. All tests use temporary SQLite
 databases and make no network calls.
 
-To inspect an in-memory run while Python is still running, keep the same graph
-and `thread_id`, then call `graph.get_state_history(config)`. Persistent
+### Inspect thread history and cross-session memory
+
+After setup, run this PowerShell example. It uses the same graph and thread
+for two turns, then a new graph and thread to demonstrate SQLite preference
+recall:
+
+```powershell
+@'
+from agentic.workflow import create_workflow
+
+email = "bob.stone@granite.com"
+graph = create_workflow()
+config = {"configurable": {"thread_id": "memory-demo"}}
+first = graph.invoke({
+    "ticket_text": "I need a password reset. Please email me at alt@example.org; I prefer email rather than phone calls.",
+    "customer_email": email, "thread_id": "memory-demo", "ticket_id": "turn-1",
+}, config)
+graph.invoke({
+    "ticket_text": "How do I reset my password?",
+    "customer_email": email, "thread_id": "memory-demo", "ticket_id": "turn-2",
+}, config)
+snapshot = graph.get_state(config)
+print("Messages:", snapshot.values["messages"])
+print("Tools:", snapshot.values["tool_usage"])
+print("Checkpoint count:", len(list(graph.get_state_history(config))))
+
+new_graph = create_workflow()
+later = new_graph.invoke({
+    "ticket_text": "How do I reset my password?",
+    "customer_email": email, "thread_id": "later-session", "ticket_id": "turn-3",
+}, {"configurable": {"thread_id": "later-session"}})
+print("Recalled preferences:", later["customer_preferences"])
+print("Personalized response:", later["response"])
+'@ | python -
+```
+
+`messages` includes customer text, agent decisions, and final replies;
+`tool_usage` records completed top-level operations with their outcome and
+ticket ID. Both grow across turns in a thread and remain in memory for the
+life of the default checkpointer. They are inspectable history, not currently
+used to interpret follow-up messages. They may contain raw customer text;
+protect checkpoints, especially if using a persistent checkpointer. Persistent
 JSONL events (including routes and tool outcomes) are available at
 `data/core/logs/udahub.jsonl`.
 

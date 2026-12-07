@@ -86,7 +86,8 @@ def search_articles(
                     "content": row["content"],
                     "tags": row["tags"],
                     "score": min(score, 1.0),
+                    "ranking_score": score,
                 }
             )
-    matches.sort(key=lambda item: (-item["score"], item["title"]))
+    matches.sort(key=lambda item: (-item["ranking_score"], item["title"]))
     return matches[: max(0, limit)]

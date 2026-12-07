@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from operator import add
 from pathlib import Path
-from typing import Any, NotRequired, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -23,11 +24,26 @@ from agentic.tools.observability import DEFAULT_LOG_PATH, log_event
 ROOT = Path(__file__).resolve().parents[1]
 CORE_DB = ROOT / "data" / "core" / "udahub.db"
 EXTERNAL_DB = ROOT / "data" / "external" / "cultpass.db"
-MIN_RELEVANCE = 0.12
+
+
+class ThreadMessage(TypedDict):
+    role: str
+    agent: str
+    content: str
+    ticket_id: str
+
+
+class ToolUsage(TypedDict):
+    agent: str
+    tool: str
+    outcome: str
+    ticket_id: str
 
 
 class TicketState(TypedDict):
     ticket_text: str
+    messages: Annotated[list[ThreadMessage], add]
+    tool_usage: Annotated[list[ToolUsage], add]
     thread_id: NotRequired[str]
     ticket_id: NotRequired[str]
     customer_email: NotRequired[str]
@@ -36,6 +52,7 @@ class TicketState(TypedDict):
     issue_type: NotRequired[str]
     priority: NotRequired[str]
     complexity: NotRequired[str]
+    is_overdue: NotRequired[bool]
     requires_human: NotRequired[bool]
     handoff_reason: NotRequired[str]
     articles: NotRequired[list[dict[str, Any]]]
@@ -76,6 +93,22 @@ def create_workflow(
             **fields,
         )
 
+    def message(state: TicketState, role: str, agent: str, content: str) -> ThreadMessage:
+        return {
+            "role": role,
+            "agent": agent,
+            "content": content,
+            "ticket_id": state.get("ticket_id", ""),
+        }
+
+    def tool_usage(state: TicketState, agent: str, tool: str, outcome: str) -> ToolUsage:
+        return {
+            "agent": agent,
+            "tool": tool,
+            "outcome": outcome,
+            "ticket_id": state.get("ticket_id", ""),
+        }
+
     def classify_node(state: TicketState) -> dict[str, Any]:
         ticket_text = state.get("ticket_text", "")
         if not ticket_text.strip():
@@ -88,13 +121,6 @@ def create_workflow(
             "received_at",
             datetime.now(timezone.utc).isoformat(),
         )
-        received_at = metadata["received_at"]
-        if not isinstance(received_at, str):
-            raise ValueError("metadata.received_at must be an ISO 8601 string.")
-        try:
-            datetime.fromisoformat(received_at.replace("Z", "+00:00"))
-        except ValueError as error:
-            raise ValueError("metadata.received_at must be an ISO 8601 string.") from error
         ticket_id = state.get("ticket_id") or str(uuid.uuid4())
         classification = classify_ticket(ticket_text, metadata)
         emit(
@@ -104,12 +130,22 @@ def create_workflow(
             issue_type=classification["issue_type"],
             priority=classification["priority"],
             complexity=classification["complexity"],
+            is_overdue=classification["is_overdue"],
             outcome="classified",
         )
         return {
             **classification,
             "metadata": metadata,
             "ticket_id": ticket_id,
+            "messages": [
+                message({**state, "ticket_id": ticket_id}, "user", "", ticket_text),
+                message(
+                    {**state, "ticket_id": ticket_id},
+                    "agent",
+                    "classifier",
+                    f"Category: {classification['issue_type']}; priority: {classification['priority']}.",
+                ),
+            ],
             "articles": [],
             "confidence": 0.0,
             "customer_context": None,
@@ -136,7 +172,14 @@ def create_workflow(
             issue_type=state.get("issue_type", "unknown"),
             priority=state.get("priority", "normal"),
         )
-        return {"next_agent": destination, "route_reason": reason, "phase": "supervised"}
+        return {
+            "next_agent": destination,
+            "route_reason": reason,
+            "phase": "supervised",
+            "messages": [
+                message(state, "agent", "supervisor", f"Route to {destination}: {reason}")
+            ],
+        }
 
     def knowledge_node(state: TicketState) -> dict[str, Any]:
         metadata = state.get("metadata", {})
@@ -165,14 +208,29 @@ def create_workflow(
             result_count=len(result["articles"]),
             outcome="retrieved" if result["articles"] else "no_match",
         )
-        return result
+        outcome = "matched" if result["articles"] else "no_match"
+        return {
+            **result,
+            "messages": [
+                message(state, "agent", "knowledge_agent", f"Knowledge search: {outcome}.")
+            ],
+            "tool_usage": [tool_usage(state, "knowledge_agent", "search_articles", outcome)],
+        }
 
     def account_node(state: TicketState) -> dict[str, Any]:
         email = state.get("customer_email", "").strip()
         if not email:
             emit(state, "agent.completed", agent="account_agent", outcome="not_requested")
-            return {"customer_context": None}
+            return {
+                "customer_context": None,
+                "messages": [message(state, "agent", "account_agent", "Account lookup not requested.")],
+            }
         customer = run_account_agent(email, external_path)
+        usage = [
+            tool_usage(
+                state, "account_agent", "lookup_customer", "found" if customer else "not_found"
+            )
+        ]
         emit(
             state,
             "tool.completed",
@@ -181,6 +239,13 @@ def create_workflow(
             outcome="found" if customer else "not_found",
         )
         if customer:
+            usage.extend([
+                tool_usage(
+                    state, "account_agent", "get_subscription_status",
+                    "found" if customer.get("subscription") else "not_found",
+                ),
+                tool_usage(state, "account_agent", "list_customer_reservations", "completed"),
+            ])
             emit(
                 state,
                 "tool.completed",
@@ -202,7 +267,16 @@ def create_workflow(
             agent="account_agent",
             outcome="found" if customer else "not_found",
         )
-        return {"customer_context": customer}
+        return {
+            "customer_context": customer,
+            "messages": [
+                message(
+                    state, "agent", "account_agent",
+                    f"Account lookup: {'found' if customer else 'not_found'}.",
+                )
+            ],
+            "tool_usage": usage,
+        }
 
     def memory_recall_node(state: TicketState) -> dict[str, Any]:
         email = state.get("customer_email", "").strip()
@@ -223,19 +297,17 @@ def create_workflow(
             preference_count=len(result["customer_preferences"]),
             outcome="completed",
         )
-        return result
+        return {
+            **result,
+            "messages": [message(state, "agent", "memory_agent", "Customer memory recalled.")],
+            "tool_usage": [
+                tool_usage(state, "memory_agent", "find_memories", "completed"),
+                tool_usage(state, "memory_agent", "get_customer_preferences", "completed"),
+            ],
+        }
 
     def resolver_node(state: TicketState) -> dict[str, Any]:
         result = resolve_ticket(state)
-        if (
-            not result.get("requires_human")
-            and state.get("confidence", 0.0) < MIN_RELEVANCE
-        ):
-            result.update(
-                requires_human=True,
-                handoff_reason="The best knowledge match is below the confidence threshold.",
-                response="",
-            )
         emit(
             state,
             "agent.completed",
@@ -244,7 +316,12 @@ def create_workflow(
             confidence=state.get("confidence", 0.0),
             article=result.get("used_article", ""),
         )
-        return {**result, "phase": "resolved"}
+        outcome = "escalate" if result.get("requires_human") else "resolved"
+        return {
+            **result,
+            "phase": "resolved",
+            "messages": [message(state, "agent", "resolver", f"Resolution decision: {outcome}.")],
+        }
 
     def escalation_node(state: TicketState) -> dict[str, Any]:
         result = run_escalation_agent(state, core_db_path=core_path)
@@ -265,7 +342,16 @@ def create_workflow(
             agent="escalation_agent",
             outcome="queued_for_human_review" if request else "handoff_recommended",
         )
-        return result
+        usage = []
+        if request:
+            usage.append(tool_usage(
+                state, "escalation_agent", "create_support_request", "queued_for_human_review"
+            ))
+        return {
+            **result,
+            "messages": [message(state, "agent", "escalation_agent", "Human handoff prepared.")],
+            "tool_usage": usage,
+        }
 
     def memory_store_node(state: TicketState) -> dict[str, Any]:
         email = state.get("customer_email", "").strip()
@@ -297,7 +383,20 @@ def create_workflow(
             article=state.get("used_article", ""),
             support_request_id=state.get("support_request", {}).get("request_id", ""),
         )
-        return {"stored_preference": preference}
+        usage = []
+        if email and state.get("customer_context") and state.get("response"):
+            usage.append(tool_usage(state, "memory_agent", "save_memory", "stored"))
+        return {
+            "stored_preference": preference,
+            "messages": [
+                message(
+                    state, "assistant",
+                    "escalation_agent" if state.get("requires_human") else "resolver",
+                    state["response"],
+                )
+            ],
+            "tool_usage": usage,
+        }
 
     def route_after_supervisor(state: TicketState) -> str:
         return state["next_agent"]

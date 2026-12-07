@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
+
+
+MIN_RELEVANCE = 0.12
+AMBIGUITY_RATIO = 0.90
 
 
 def resolve_ticket(state: dict[str, Any]) -> dict[str, Any]:
@@ -31,6 +36,37 @@ def resolve_ticket(state: dict[str, Any]) -> dict[str, Any]:
             "response": "",
             "requires_human": True,
             "handoff_reason": "The matched customer account is blocked and needs review.",
+        }
+
+    confidence = state.get("confidence")
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not math.isfinite(confidence)
+        or not 0 <= confidence <= 1
+    ):
+        raise ValueError("A valid knowledge confidence score between 0 and 1 is required.")
+    if confidence < MIN_RELEVANCE:
+        return {
+            "response": "",
+            "requires_human": True,
+            "handoff_reason": "The best knowledge match is below the confidence threshold.",
+        }
+
+    ranking_scores = [candidate.get("ranking_score") for candidate in articles[:2]]
+    if any(
+        isinstance(score, bool)
+        or not isinstance(score, (int, float))
+        or not math.isfinite(score)
+        or score <= 0
+        for score in ranking_scores
+    ):
+        raise ValueError("Retrieved articles must have valid positive ranking scores.")
+    if len(ranking_scores) > 1 and ranking_scores[1] >= AMBIGUITY_RATIO * ranking_scores[0]:
+        return {
+            "response": "",
+            "requires_human": True,
+            "handoff_reason": "Knowledge matches are ambiguous and require human review.",
         }
 
     response = f"{article['content']}\n\nSource: {article['title']}"

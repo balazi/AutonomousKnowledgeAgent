@@ -6,9 +6,12 @@ import tempfile
 import unittest
 import uuid
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from agentic.agents.classifier import classify_ticket
+from agentic.agents.resolver import MIN_RELEVANCE, resolve_ticket
 from agentic.tools.customer_data import (
     find_memories,
     get_customer_preferences,
@@ -114,6 +117,72 @@ class UdaHubWorkflowTests(unittest.TestCase):
         self.assertEqual(result["used_article"], "What's Included in a CultPass Subscription")
         self.assertIn("Source:", result["response"])
 
+    def test_low_nonzero_relevance_escalates_before_answering(self) -> None:
+        message = "password " + " ".join(f"unrelatedword{i}" for i in range(25))
+        result = self.invoke(message)
+        self.assertEqual(result["issue_type"], "login")
+        self.assertGreater(result["confidence"], 0)
+        self.assertLess(result["confidence"], MIN_RELEVANCE)
+        self.assertTrue(result["requires_human"])
+        self.assertIn("below the confidence threshold", result["escalation_summary"])
+        self.assertNotIn(result["articles"][0]["content"], result["response"])
+        events = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(any(
+            event.get("agent") == "resolver" and event.get("outcome") == "escalate"
+            for event in events
+        ))
+
+    def test_ambiguous_matches_escalate_but_capped_scores_are_ranked(self) -> None:
+        ambiguous = self.invoke("I need help with my reservation", thread_id="ambiguous")
+        self.assertTrue(ambiguous["requires_human"])
+        self.assertIn("ambiguous", ambiguous["escalation_summary"])
+        self.assertNotIn(ambiguous["articles"][0]["content"], ambiguous["response"])
+
+        clear = self.invoke("cancel my subscription", thread_id="clear-capped")
+        self.assertEqual(clear["articles"][0]["score"], 1.0)
+        self.assertEqual(clear["articles"][1]["score"], 1.0)
+        self.assertGreater(clear["articles"][0]["ranking_score"], clear["articles"][1]["ranking_score"])
+        self.assertFalse(clear["requires_human"])
+        self.assertEqual(clear["used_article"], "How to Cancel or Pause a Subscription")
+
+    def test_resolver_confidence_and_ambiguity_boundaries(self) -> None:
+        article = {"title": "Best", "content": "Grounded instructions", "ranking_score": 1.0}
+        second = {"title": "Other", "content": "Other instructions", "ranking_score": 0.9}
+        with self.subTest("below confidence"):
+            result = resolve_ticket({"articles": [article], "confidence": MIN_RELEVANCE - 0.001})
+            self.assertTrue(result["requires_human"])
+            self.assertEqual(result["response"], "")
+        with self.subTest("threshold included"):
+            result = resolve_ticket({"articles": [article], "confidence": MIN_RELEVANCE})
+            self.assertFalse(result["requires_human"])
+            self.assertIn(article["content"], result["response"])
+        with self.subTest("ambiguity boundary included"):
+            result = resolve_ticket({"articles": [article, second], "confidence": 1.0})
+            self.assertTrue(result["requires_human"])
+            self.assertEqual(result["response"], "")
+            self.assertIn("ambiguous", result["handoff_reason"])
+        with self.subTest("below ambiguity boundary"):
+            result = resolve_ticket({
+                "articles": [article, {**second, "ranking_score": 0.899}],
+                "confidence": 1.0,
+            })
+            self.assertFalse(result["requires_human"])
+        with self.subTest("invalid confidence"):
+            with self.assertRaises(ValueError):
+                resolve_ticket({"articles": [article]})
+        with self.subTest("no article"):
+            result = resolve_ticket({"articles": [], "confidence": 0.0})
+            self.assertTrue(result["requires_human"])
+            self.assertIn("No relevant", result["handoff_reason"])
+        with self.subTest("policy reason preserved"):
+            result = resolve_ticket({
+                "articles": [article],
+                "confidence": 0.01,
+                "requires_human": True,
+                "handoff_reason": "Policy review required.",
+            })
+            self.assertEqual(result["handoff_reason"], "Policy review required.")
+
     def test_metadata_urgency_and_complexity_affect_routing(self) -> None:
         high = self.graph.invoke(
             {
@@ -134,7 +203,7 @@ class UdaHubWorkflowTests(unittest.TestCase):
                 "metadata": {
                     "channel": "email",
                     "urgency": "urgent",
-                    "received_at": "2026-12-07T10:00:00+00:00",
+                    "received_at": datetime.now(timezone.utc).isoformat(),
                 },
             },
             config={"configurable": {"thread_id": "urgent-metadata"}},
@@ -154,6 +223,73 @@ class UdaHubWorkflowTests(unittest.TestCase):
         self.assertEqual(complex_ticket["complexity"], "high")
         self.assertTrue(complex_ticket["requires_human"])
         self.assertIn("complexity", complex_ticket["escalation_summary"])
+
+    def test_received_date_changes_supervisor_route_at_48_hours(self) -> None:
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now if tz is not None else now.replace(tzinfo=None)
+
+        text = "What is included in my CultPass subscription?"
+        results = []
+        with patch("agentic.agents.classifier.datetime", FixedDatetime):
+            for name, received in (
+                ("recent", now - timedelta(hours=48) + timedelta(seconds=1)),
+                ("overdue", (now - timedelta(hours=48)).astimezone(
+                    timezone(timedelta(hours=5, minutes=30))
+                )),
+            ):
+                results.append(
+                    self.graph.invoke(
+                        {
+                            "ticket_text": text,
+                            "thread_id": name,
+                            "metadata": {"received_at": received.isoformat()},
+                        },
+                        config={"configurable": {"thread_id": name}},
+                    )
+                )
+
+        recent, overdue = results
+        self.assertEqual(recent["priority"], "normal")
+        self.assertFalse(recent["is_overdue"])
+        self.assertFalse(recent["requires_human"])
+        self.assertEqual(overdue["priority"], "high")
+        self.assertTrue(overdue["is_overdue"])
+        self.assertTrue(overdue["requires_human"])
+        self.assertIn("at least 48 hours ago", overdue["escalation_summary"])
+        events = [
+            json.loads(line)
+            for line in self.log_path.read_text(encoding="utf-8").splitlines()
+        ]
+        routes = {
+            event["thread_id"]: event["destination"]
+            for event in events
+            if event["event"] == "route.selected"
+            and event["destination"] in {"knowledge_agent", "account_agent"}
+        }
+        self.assertEqual(routes, {"recent": "knowledge_agent", "overdue": "account_agent"})
+
+    def test_received_date_validation_and_naive_utc(self) -> None:
+        now = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now if tz is not None else now.replace(tzinfo=None)
+
+        with patch("agentic.agents.classifier.datetime", FixedDatetime):
+            result = classify_ticket(
+                "What is included in my subscription?",
+                {"received_at": "2026-12-05T12:00:00"},
+            )
+            self.assertTrue(result["is_overdue"])
+            for received in (None, "not-a-date", "2026-12-07T12:00:01Z"):
+                with self.subTest(received=received):
+                    with self.assertRaises(ValueError):
+                        classify_ticket("subscription", {"received_at": received})
 
     def test_blocked_customer_is_escalated_without_account_action(self) -> None:
         result = self.invoke(
@@ -207,6 +343,71 @@ class UdaHubWorkflowTests(unittest.TestCase):
             )
         )
         self.assertGreater(len(history), 1)
+
+    def test_thread_messages_and_tool_usage_are_inspectable_across_turns(self) -> None:
+        first_text = "Where can I see my monthly quota?"
+        second_text = "How do I reset my password?"
+        first = self.invoke(first_text, email="bob.stone@granite.com", thread_id="history")
+        second = self.invoke(second_text, email="bob.stone@granite.com", thread_id="history")
+        config = {"configurable": {"thread_id": "history"}}
+        snapshot = self.graph.get_state(config)
+
+        self.assertEqual(snapshot.values["messages"], second["messages"])
+        self.assertEqual(snapshot.values["tool_usage"], second["tool_usage"])
+        customer_messages = [
+            item for item in second["messages"] if item["role"] == "user"
+        ]
+        assistant_messages = [
+            item for item in second["messages"] if item["role"] == "assistant"
+        ]
+        self.assertEqual([item["content"] for item in customer_messages], [first_text, second_text])
+        self.assertEqual(
+            [item["content"] for item in assistant_messages],
+            [first["response"], second["response"]],
+        )
+        self.assertEqual(
+            [item["ticket_id"] for item in customer_messages],
+            [first["ticket_id"], second["ticket_id"]],
+        )
+        self.assertTrue(any(item["role"] == "agent" for item in second["messages"]))
+        for ticket in (first, second):
+            tools = {
+                item["tool"]: item["outcome"]
+                for item in second["tool_usage"] if item["ticket_id"] == ticket["ticket_id"]
+            }
+            self.assertEqual(tools["search_articles"], "matched")
+            self.assertEqual(tools["lookup_customer"], "found")
+            self.assertEqual(tools["save_memory"], "stored")
+            self.assertIn("find_memories", tools)
+            self.assertIn("get_customer_preferences", tools)
+        history = list(self.graph.get_state_history(config))
+        self.assertTrue(any(
+            any(entry["role"] == "user" for entry in item.values.get("messages", []))
+            and not item.values.get("tool_usage", [])
+            for item in history
+        ))
+        self.assertTrue(any(
+            any(entry["tool"] == "search_articles" for entry in item.values.get("tool_usage", []))
+            for item in history
+        ))
+        other = self.invoke("How do I reset my password?", thread_id="other-history")
+        self.assertEqual(len([m for m in other["messages"] if m["role"] == "user"]), 1)
+        self.assertNotIn(first_text, [m["content"] for m in other["messages"]])
+        self.assertNotIn("lookup_customer", [t["tool"] for t in other["tool_usage"]])
+
+    def test_thread_tool_usage_records_actual_escalation_path(self) -> None:
+        result = self.invoke(
+            "Please refund the duplicate payment.",
+            email="bob.stone@granite.com",
+            thread_id="review-history",
+        )
+        self.assertTrue(result["requires_human"])
+        self.assertTrue(any(
+            entry["tool"] == "create_support_request"
+            and entry["outcome"] == "queued_for_human_review"
+            for entry in result["tool_usage"]
+        ))
+        self.assertEqual(result["messages"][-1]["content"], result["response"])
 
     def test_customer_lookup_and_memory_are_scoped_and_email_is_not_stored(self) -> None:
         customer = lookup_customer("BOB.STONE@GRANITE.COM", self.external_db)

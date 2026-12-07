@@ -69,8 +69,15 @@ def main() -> None:
         help="Ticket complexity metadata.",
     )
     parser.add_argument("--tag", action="append", default=[], help="Ticket tag (repeatable).")
+    parser.add_argument(
+        "--received-at",
+        help="Receipt time in ISO 8601 (UTC if no offset); available with --once.",
+    )
     parser.add_argument("--once", help="Resolve one ticket and exit.")
     args = parser.parse_args()
+
+    if args.received_at and args.once is None:
+        parser.error("--received-at requires --once")
 
     initialize_databases(CORE_DB, EXTERNAL_DB)
     metadata = {
@@ -78,7 +85,7 @@ def main() -> None:
         "urgency": args.urgency,
         "complexity": args.complexity,
         "tags": args.tag,
-        "received_at": datetime.now(timezone.utc).isoformat(),
+        "received_at": args.received_at or datetime.now(timezone.utc).isoformat(),
     }
     if args.once is not None:
         thread_id = str(uuid.uuid4())
