@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 from operator import add
@@ -18,12 +19,22 @@ from agentic.agents.knowledge_agent import run_knowledge_agent
 from agentic.agents.memory_agent import recall_customer_memory, remember_interaction
 from agentic.agents.resolver import resolve_ticket
 from agentic.agents.supervisor import final_route, initial_route
+from agentic.tools.customer_data import customer_key
 from agentic.tools.observability import DEFAULT_LOG_PATH, log_event
 
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_DB = ROOT / "data" / "core" / "udahub.db"
 EXTERNAL_DB = ROOT / "data" / "external" / "cultpass.db"
+_FOLLOW_UP = re.compile(r"\b(?:it|its|this|that|these|those|them|what about|how about)\b", re.I)
+_CONTEXT_CATEGORY = {
+    "subscription": "subscription",
+    "reservation": "reservation",
+    "login": "login",
+    "accessibility": "accessibility",
+    "technical": "technical issue",
+    "account": "profile",
+}
 
 
 class ThreadMessage(TypedDict):
@@ -31,6 +42,8 @@ class ThreadMessage(TypedDict):
     agent: str
     content: str
     ticket_id: str
+    account_id: str
+    customer_key: str
 
 
 class ToolUsage(TypedDict):
@@ -46,6 +59,8 @@ class TicketState(TypedDict):
     tool_usage: Annotated[list[ToolUsage], add]
     thread_id: NotRequired[str]
     ticket_id: NotRequired[str]
+    context_used: NotRequired[bool]
+    contextual_ticket_text: NotRequired[str]
     customer_email: NotRequired[str]
     account_id: NotRequired[str]
     metadata: NotRequired[dict[str, Any]]
@@ -74,8 +89,12 @@ def create_workflow(
     external_db_path: Path | str = EXTERNAL_DB,
     checkpointer: Any | None = None,
     log_path: Path | str = DEFAULT_LOG_PATH,
+    *,
+    retrieval_mode: str = "lexical",
 ):
     """Build and compile a hierarchical StateGraph of specialized agents."""
+    if retrieval_mode not in {"lexical", "hybrid"}:
+        raise ValueError("retrieval_mode must be 'lexical' or 'hybrid'.")
     core_path = Path(core_db_path)
     external_path = Path(external_db_path)
 
@@ -99,6 +118,8 @@ def create_workflow(
             "agent": agent,
             "content": content,
             "ticket_id": state.get("ticket_id", ""),
+            "account_id": state.get("account_id", "cultpass"),
+            "customer_key": customer_key(state["customer_email"]) if state.get("customer_email", "").strip() else "",
         }
 
     def tool_usage(state: TicketState, agent: str, tool: str, outcome: str) -> ToolUsage:
@@ -123,6 +144,32 @@ def create_workflow(
         )
         ticket_id = state.get("ticket_id") or str(uuid.uuid4())
         classification = classify_ticket(ticket_text, metadata)
+        context_used = False
+        contextual_text = ticket_text
+        previous_user = next(
+            (item for item in reversed(state.get("messages", [])) if item["role"] == "user"),
+            None,
+        )
+        previous_reply = next(
+            (item for item in reversed(state.get("messages", [])) if item["role"] == "assistant"),
+            None,
+        )
+        current_customer = customer_key(state["customer_email"]) if state.get("customer_email", "").strip() else ""
+        previous_topic = _CONTEXT_CATEGORY.get(state.get("issue_type", ""))
+        if (
+            classification["issue_type"] == "unknown"
+            and _FOLLOW_UP.search(ticket_text)
+            and previous_user
+            and previous_reply
+            and previous_reply["ticket_id"] == previous_user["ticket_id"]
+            and previous_user.get("account_id") == state.get("account_id", "cultpass")
+            and previous_user.get("customer_key") == current_customer
+            and previous_topic
+            and not state.get("requires_human", True)
+        ):
+            classification = classify_ticket(f"{ticket_text} {previous_topic}", metadata)
+            contextual_text = f"{ticket_text} {previous_topic}"
+            context_used = True
         emit(
             {**state, "metadata": metadata, "ticket_id": ticket_id},
             "agent.completed",
@@ -131,12 +178,15 @@ def create_workflow(
             priority=classification["priority"],
             complexity=classification["complexity"],
             is_overdue=classification["is_overdue"],
+            context_used=context_used,
             outcome="classified",
         )
         return {
             **classification,
             "metadata": metadata,
             "ticket_id": ticket_id,
+            "context_used": context_used,
+            "contextual_ticket_text": contextual_text,
             "messages": [
                 message({**state, "ticket_id": ticket_id}, "user", "", ticket_text),
                 message(
@@ -186,11 +236,12 @@ def create_workflow(
         tags = metadata.get("tags", [])
         if isinstance(tags, str):
             tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
-        query = " ".join([state["ticket_text"], *tags])
+        query = " ".join([state["contextual_ticket_text"], *tags])
         result = run_knowledge_agent(
             query,
             core_path,
             state.get("account_id", "cultpass"),
+            retrieval_mode=retrieval_mode,
         )
         emit(
             state,
@@ -284,7 +335,7 @@ def create_workflow(
             return {"memory_context": [], "customer_preferences": []}
         result = recall_customer_memory(
             email,
-            state["ticket_text"],
+            state["contextual_ticket_text"],
             core_path,
             state.get("account_id", "cultpass"),
         )

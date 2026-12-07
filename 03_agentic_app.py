@@ -20,8 +20,8 @@ def _print_result(result: dict) -> None:
     print()
 
 
-def chat(customer_email: str = "", metadata: dict | None = None) -> None:
-    graph = create_workflow()
+def chat(customer_email: str = "", metadata: dict | None = None, retrieval_mode: str = "lexical") -> None:
+    graph = create_workflow(retrieval_mode=retrieval_mode)
     thread_id = str(uuid.uuid4())
     print("UDA-Hub support assistant. Enter a ticket; type 'exit' to quit.")
     while True:
@@ -74,6 +74,10 @@ def main() -> None:
         help="Receipt time in ISO 8601 (UTC if no offset); available with --once.",
     )
     parser.add_argument("--once", help="Resolve one ticket and exit.")
+    parser.add_argument(
+        "--retrieval-mode", choices=("lexical", "hybrid"), default="lexical",
+        help="Choose default lexical search or experimental offline hybrid reranking.",
+    )
     args = parser.parse_args()
 
     if args.received_at and args.once is None:
@@ -89,7 +93,7 @@ def main() -> None:
     }
     if args.once is not None:
         thread_id = str(uuid.uuid4())
-        result = create_workflow().invoke(
+        result = create_workflow(retrieval_mode=args.retrieval_mode).invoke(
             {
                 "ticket_text": args.once,
                 "customer_email": args.email,
@@ -101,7 +105,7 @@ def main() -> None:
         )
         _print_result(result)
     else:
-        chat(args.email, metadata)
+        chat(args.email, metadata, args.retrieval_mode)
 
 
 if __name__ == "__main__":

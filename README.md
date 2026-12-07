@@ -27,6 +27,8 @@ python 03_agentic_app.py
 For the rubric's notebook-based setup flow, run `01_external_db_setup.ipynb`
 first, followed by `02_core_db_setup.ipynb`. The script above performs the
 same setup in one step.
+Both notebooks include saved outputs from a successful clean-copy execution,
+including database row counts, required tables, and an article retrieval.
 
 The chat accepts a ticket message and optional customer email. Use `exit` to
 quit. To process one ticket without entering chat:
@@ -74,6 +76,9 @@ python 03_agentic_app.py --once "I need help with my reservation"
 # Low confidence: one matching term diluted by unrelated words.
 $noise = (0..24 | ForEach-Object { "unrelatedword$_" }) -join " "
 python 03_agentic_app.py --once "password $noise"
+
+# Optional offline hybrid retrieval: lexical search plus local latent vectors.
+python 03_agentic_app.py --once "What is included in my CultPass subscription?" --retrieval-mode hybrid
 ```
 
 The response shows the outcome and handoff reason. To inspect actual supervisor
@@ -99,6 +104,17 @@ Confidence is a lexical relevance heuristic, not a probability; the resolver
 requires at least 0.12 and escalates when a second match has at least 90% of
 the top uncapped score. All tests use temporary SQLite
 databases and make no network calls.
+The suite was also run in a separate Python process from a clean temporary copy
+of this solution, not by an external reviewer. On 2026-12-07, it reported:
+
+```text
+Ran 27 tests in 6.371s
+OK
+```
+
+In the same clean-copy check, both setup notebooks executed all code cells
+without errors; their saved outputs report 15 knowledge articles and a
+successful password-reset article retrieval.
 
 ### Inspect thread history and cross-session memory
 
@@ -118,12 +134,13 @@ first = graph.invoke({
     "customer_email": email, "thread_id": "memory-demo", "ticket_id": "turn-1",
 }, config)
 graph.invoke({
-    "ticket_text": "How do I reset my password?",
+    "ticket_text": "How do I reset it?",
     "customer_email": email, "thread_id": "memory-demo", "ticket_id": "turn-2",
 }, config)
 snapshot = graph.get_state(config)
 print("Messages:", snapshot.values["messages"])
 print("Tools:", snapshot.values["tool_usage"])
+print("Follow-up used previous topic:", snapshot.values["context_used"])
 print("Checkpoint count:", len(list(graph.get_state_history(config))))
 
 new_graph = create_workflow()
@@ -139,11 +156,19 @@ print("Personalized response:", later["response"])
 `messages` includes customer text, agent decisions, and final replies;
 `tool_usage` records completed top-level operations with their outcome and
 ticket ID. Both grow across turns in a thread and remain in memory for the
-life of the default checkpointer. They are inspectable history, not currently
-used to interpret follow-up messages. They may contain raw customer text;
+life of the default checkpointer. Explicit references such as "it" can reuse
+the preceding resolved topic for classification and retrieval, provided the
+account and customer match. New topics and safety rules take precedence; other
+ambiguous follow-ups may still require human review. They may contain raw customer text;
 protect checkpoints, especially if using a persistent checkpointer. Persistent
 JSONL events (including routes and tool outcomes) are available at
 `data/core/logs/udahub.jsonl`.
+
+The optional `--retrieval-mode hybrid` fits local TF-IDF/SVD latent vectors to
+the account's articles and uses cosine similarity to rerank lexical matches.
+It does not retrieve articles with no lexical overlap, download a model, or
+make API calls. The small corpus limits semantic quality; lexical retrieval
+remains the default.
 
 ## Architecture
 
@@ -169,5 +194,6 @@ external support platform.
 ## Dependencies
 
 The required Python packages and version floors are listed in
-`requirements.txt`. Validation was run with Python 3.11.9, LangGraph 1.2.25, and ipykernel 7.2.0.
+`requirements.txt`. Validation was run with Python 3.11.9, LangGraph 1.2.25,
+ipykernel 7.2.0, and scikit-learn 1.8.0.
 The declared minimums are LangGraph 0.5.4 and ipykernel 6.30.0.

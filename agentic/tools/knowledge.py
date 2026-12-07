@@ -1,4 +1,4 @@
-"""Lexical knowledge-base retrieval with transparent relevance scores."""
+"""Lexical retrieval and optional locally trained latent-vector reranking."""
 
 from __future__ import annotations
 
@@ -49,8 +49,12 @@ def search_articles(
     db_path: Path | str,
     account_id: str = "cultpass",
     limit: int = 3,
+    *,
+    retrieval_mode: str = "lexical",
 ) -> list[dict[str, Any]]:
     """Search the account-specific article corpus and return scored matches."""
+    if retrieval_mode not in {"lexical", "hybrid"}:
+        raise ValueError("retrieval_mode must be 'lexical' or 'hybrid'.")
     path = Path(db_path)
     if not path.is_file():
         raise FileNotFoundError(
@@ -69,7 +73,7 @@ def search_articles(
         ).fetchall()
 
     matches: list[dict[str, Any]] = []
-    for row in rows:
+    for row_index, row in enumerate(rows):
         title_terms = _tokens(row["title"])
         tag_terms = _tokens(row["tags"])
         content_terms = _tokens(row["content"])
@@ -87,7 +91,33 @@ def search_articles(
                     "tags": row["tags"],
                     "score": min(score, 1.0),
                     "ranking_score": score,
+                    "_row_index": row_index,
                 }
             )
+    if retrieval_mode == "hybrid" and matches:
+        from sklearn.decomposition import TruncatedSVD
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.preprocessing import normalize
+
+        documents = [
+            " ".join(sorted(_tokens(f"{row['title']} {row['tags']} {row['content']}")))
+            for row in rows
+        ]
+        vectorizer = TfidfVectorizer(token_pattern=r"(?u)\b\w+\b")
+        matrix = vectorizer.fit_transform(documents)
+        query_vector = vectorizer.transform([" ".join(sorted(query_terms))])
+        dimensions = min(6, matrix.shape[0] - 1, matrix.shape[1] - 1)
+        if dimensions > 0:
+            model = TruncatedSVD(n_components=dimensions, random_state=0)
+            article_vectors = normalize(model.fit_transform(matrix))
+            query_embedding = normalize(model.transform(query_vector))
+            similarities = (article_vectors @ query_embedding.T).ravel()
+        else:
+            similarities = (matrix @ query_vector.T).toarray().ravel()
+        for item in matches:
+            item["semantic_score"] = min(1.0, max(0.0, float(similarities[item["_row_index"]])))
+            item["ranking_score"] += 0.2 * item["semantic_score"]
+    for item in matches:
+        del item["_row_index"]
     matches.sort(key=lambda item: (-item["ranking_score"], item["title"]))
     return matches[: max(0, limit)]

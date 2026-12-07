@@ -110,6 +110,55 @@ class UdaHubWorkflowTests(unittest.TestCase):
         self.assertTrue(results)
         self.assertEqual(results[0]["title"], "Troubleshooting Login and Password Reset")
 
+    def test_hybrid_retrieval_reranks_lexical_candidates_without_inventing_matches(self) -> None:
+        lexical = search_articles("reservation attendance", self.core_db, limit=10)
+        hybrid = search_articles(
+            "reservation attendance", self.core_db, limit=10, retrieval_mode="hybrid"
+        )
+        lexical_titles = [item["title"] for item in lexical]
+        hybrid_titles = [item["title"] for item in hybrid]
+        self.assertEqual(set(lexical_titles), set(hybrid_titles))
+        title = "What's Included in a CultPass Subscription"
+        self.assertLess(hybrid_titles.index(title), lexical_titles.index(title))
+        lexical_by_title = {item["title"]: item for item in lexical}
+        for item in hybrid:
+            self.assertEqual(item["score"], lexical_by_title[item["title"]]["score"])
+            self.assertGreaterEqual(item["semantic_score"], 0)
+            self.assertLessEqual(item["semantic_score"], 1.000001)
+        self.assertEqual(search_articles("zyxwvxyz", self.core_db, retrieval_mode="hybrid"), [])
+        self.assertEqual(search_articles(
+            "reservation", self.core_db, account_id="another-account", retrieval_mode="hybrid"
+        ), [])
+        with self.assertRaises(ValueError):
+            search_articles("reservation", self.core_db, retrieval_mode="invalid")
+
+    def test_hybrid_retrieval_is_available_in_the_workflow(self) -> None:
+        graph = create_workflow(
+            self.core_db, self.external_db, log_path=self.log_path, retrieval_mode="hybrid"
+        )
+        result = graph.invoke(
+            {"ticket_text": "What is included in my CultPass subscription?"},
+            config={"configurable": {"thread_id": "hybrid"}},
+        )
+        self.assertFalse(result["requires_human"])
+        self.assertIn("semantic_score", result["articles"][0])
+        self.assertIn("What's Included in a CultPass Subscription", result["response"])
+
+    def test_hybrid_scores_duplicate_titles_independently(self) -> None:
+        with closing(sqlite3.connect(self.core_db)) as connection, connection:
+            connection.execute(
+                "INSERT INTO knowledge (article_id, account_id, title, content, tags) VALUES (?, ?, ?, ?, ?)",
+                ("duplicate-title", "cultpass", "Troubleshooting Login and Password Reset",
+                 "A spacewalk requires special equipment.", "spacewalk"),
+            )
+        matches = search_articles("password spacewalk", self.core_db, limit=20, retrieval_mode="hybrid")
+        duplicates = [
+            item["semantic_score"] for item in matches
+            if item["title"] == "Troubleshooting Login and Password Reset"
+        ]
+        self.assertEqual(len(duplicates), 2)
+        self.assertNotEqual(duplicates[0], duplicates[1])
+
     def test_known_customer_response_is_grounded(self) -> None:
         result = self.invoke("What is included in my CultPass subscription?", email="bob.stone@granite.com")
         self.assertEqual(result["issue_type"], "subscription")
@@ -343,6 +392,55 @@ class UdaHubWorkflowTests(unittest.TestCase):
             )
         )
         self.assertGreater(len(history), 1)
+
+    def test_follow_up_uses_prior_thread_topic_for_classification_and_retrieval(self) -> None:
+        first = self.invoke(
+            "What is included in my CultPass subscription?", thread_id="follow-up"
+        )
+        self.assertFalse(first["requires_human"])
+        follow_up = self.invoke("How do I cancel it?", thread_id="follow-up")
+        self.assertEqual(follow_up["issue_type"], "subscription")
+        self.assertTrue(follow_up["context_used"])
+        self.assertFalse(follow_up["requires_human"])
+        self.assertEqual(follow_up["used_article"], "How to Cancel or Pause a Subscription")
+        self.assertIn("Manage Plan", follow_up["response"])
+
+        standalone = self.invoke("How do I cancel it?", thread_id="unrelated")
+        self.assertFalse(standalone["context_used"])
+        self.assertTrue(standalone["requires_human"])
+        urgent = self.invoke("How do I pause it today?", thread_id="follow-up")
+        self.assertTrue(urgent["context_used"])
+        self.assertEqual(urgent["priority"], "high")
+        self.assertTrue(urgent["requires_human"])
+
+    def test_follow_up_context_never_overrides_new_topics_or_customer_scope(self) -> None:
+        self.invoke(
+            "What is included in my CultPass subscription?",
+            email="bob.stone@granite.com",
+            thread_id="scoped-follow-up",
+        )
+        different_customer = self.invoke(
+            "How do I cancel it?",
+            email="cathy.bloom@florals.org",
+            thread_id="scoped-follow-up",
+        )
+        self.assertFalse(different_customer["context_used"])
+        self.assertTrue(different_customer["requires_human"])
+        safety = self.invoke(
+            "There is an unsafe situation at the venue.",
+            email="cathy.bloom@florals.org",
+            thread_id="scoped-follow-up",
+        )
+        self.assertEqual(safety["issue_type"], "safety")
+        self.assertTrue(safety["requires_human"])
+        self.assertFalse(safety["context_used"])
+        after_escalation = self.invoke(
+            "How do I handle it?",
+            email="cathy.bloom@florals.org",
+            thread_id="scoped-follow-up",
+        )
+        self.assertFalse(after_escalation["context_used"])
+        self.assertTrue(after_escalation["requires_human"])
 
     def test_thread_messages_and_tool_usage_are_inspectable_across_turns(self) -> None:
         first_text = "Where can I see my monthly quota?"

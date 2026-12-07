@@ -81,8 +81,15 @@ artificial ties when both reported confidences are 1.0. These thresholds are
 demo heuristics, not calibrated probabilities. Existing policy and account
 review reasons take precedence. Otherwise, the resolver cites the best article
 and returns its support instructions rather than inventing policy.
-This transparent implementation requires no embedding model or network
-service; a production system would benefit from hybrid/vector retrieval.
+The default mode is lexical. The experimental `hybrid` mode fits TF-IDF and
+up to six latent semantic dimensions (truncated SVD) on the current account's
+articles, then adds `0.2 * cosine_similarity` to each lexical candidate's
+uncapped ranking score. Confidence remains the original lexical score and the
+same confidence/ambiguity gates apply. Only lexical candidates are reranked:
+out-of-vocabulary or zero-overlap queries still escalate. The model is trained
+locally on every search, without an API or pretrained model; the tiny corpus
+limits its semantic quality. This is a prototype, not a calibrated embedding
+model or a demonstrated production-quality retrieval improvement.
 
 ## Memory and privacy
 
@@ -92,9 +99,15 @@ service; a production system would benefit from hybrid/vector retrieval.
   (completed top-level operations, their agents, outcomes, and ticket IDs)
   across invocations of the same thread. Inspect current state with
   `graph.get_state(config).values` and earlier snapshots with
-  `graph.get_state_history(config)`. Different threads are isolated. These
-  fields are inspectable history; the classifier and retrieval still process
-  the current ticket rather than using previous messages as context.
+  `graph.get_state_history(config)`. Different threads are isolated. For an
+  otherwise unclassified message with an explicit reference such as "it" or
+  "that", the classifier uses the immediately preceding resolved turn's topic
+  as context and search appends that topic to the current message. It does so
+  only for the same account and customer key and after a completed response;
+  otherwise it escalates an unclassified message. Explicit new topics and
+  current safety/urgency rules take precedence. This bounded heuristic cannot
+  interpret every follow-up. A thread without a customer email relies on
+  callers to keep its ID private; the demo does not authenticate thread access.
 - **Long-term:** `conversation_memories` stores a category, redacted customer
   message, response, and any explicitly stated contact preference. A
   customer-specific SHA-256 email key scopes retrieval; it is pseudonymous,
